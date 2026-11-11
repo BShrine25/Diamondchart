@@ -14792,21 +14792,27 @@ function resolveSqueezeMiss(roll){
   GS.stage = 'squeeze-miss-result';
   render();
 }
-// Lowest end of the roll range: a foul that would otherwise be totally harmless instead catches the
-// runner flat-footed, doubled off 3rd automatically — no roll needed for the throw, no infield
-// positioning dependency, just the roll itself landing in this bottom band.
+// Lowest end of the roll range: the foul is caught in the air (batter out) AND the runner on 3rd is
+// doubled off — a foul-out double play, no roll needed for either. The at-bat is over, so this ends the
+// plate appearance like any other result rather than letting the batter keep hitting. Other runners
+// stay put (a foul ball is a dead ball). Squeezes are only available under 2 outs, so the second out
+// can at most end the inning, never overshoot it.
 function resolveSqueezeFoulDoubled(roll){
   const tk = battingTeamKey(GS), fk = fieldingTeamKey(GS);
   const runnerName = GS.bases[2];
+  const b = currentBatter(GS);
+  const pitcherName = currentPitcher(GS).name;
   const bases = GS.bases.slice();
   bases[2] = null;
   GS.bases = bases;
-  GS.outs += 1;
-  GS.pitcherOuts[fk] += 1; creditPitch(GS, fk, currentPitcher(GS).name, 'outs');
-  logEntry(GS, `Squeeze fouled off (roll ${roll}) \u2014 <b>${runnerName}</b> doubled off 3rd.`);
-  GS.contestResult = { label:`Squeeze \u2014 Attempt ${GS.squeezeAttempt}`, defLabel:'Roll', defValue:'', roll, defTotal:roll, offLabel:'Result', offValue:'Foul', bannerClass:'out', bannerText:`${runnerName} Doubled Off 3rd`, extraNote:'A foul ball here catches the runner instead of just being a dead ball.', onAdvance: doThrowPitch };
-  GS.onBaseBonus = -2;
-  GS.stage = 'squeeze-miss-result';
+  GS.outs += 2;
+  GS.pitcherOuts[fk] += 2; creditPitch(GS, fk, pitcherName, 'outs', 2);
+  creditBat(GS, tk, b.name, 'AB'); // the foul out is the batter's at-bat
+  GS.lastResolved = { batter: b };
+  finishPA(GS, 0, '');
+  logEntry(GS, `Squeeze fouled off (roll ${roll}) \u2014 <b>${b.name}</b> out on the foul, <b>${runnerName}</b> doubled off 3rd.`);
+  GS.contestResult = { label:`Squeeze \u2014 Attempt ${GS.squeezeAttempt}`, defLabel:'Roll', defValue:'', roll, defTotal:roll, offLabel:'Result', offValue:'Foul Out', bannerClass:'out', bannerText:'Foul Out \u2014 Double Play', extraNote:`${runnerName} doubled off 3rd.` };
+  GS.stage = 'squeeze-result';
   render();
 }
 function resolveSqueezeTakeAtBat(logText){
