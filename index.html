@@ -2353,6 +2353,18 @@ function bestDefensiveAlignment(startingNine){
 // Deep-enough clone for a live game: player objects get copied (so position/roster
 // swaps don't affect TEAM_POOL), but each player's own chart array is left shared
 // since it's never mutated.
+// A game team's pitchers array is [today's starter, ...bullpen, ...the OTHER rotation starters]. The
+// other starters sit at the very end so a human can bring one in from the pen picker's "Starters"
+// view; everything that means "the bullpen" (CPU relief choices, auto-relief, mat display) skips them
+// via isStarterReliefSlot, so nothing changes for anyone who doesn't ask for one.
+function buildGamePitchers(rotation, starter, bullpen){
+  return [starter, ...bullpen, ...rotation.filter(r=>r && starter && r.name!==starter.name)].filter(Boolean);
+}
+function isStarterReliefSlot(team, i){
+  if(!team || !team.pitchers || i<=0) return false;
+  const p = team.pitchers[i];
+  return !!(p && team.rotation && team.rotation.some(r=>r.name===p.name));
+}
 function cloneTeamForGame(poolTeam, starterIdx, seasonIdx){
   const clonePlayer = p => Object.assign({}, p);
   const lineup = bestDefensiveAlignment(poolTeam.lineup.map(clonePlayer));
@@ -2361,7 +2373,7 @@ function cloneTeamForGame(poolTeam, starterIdx, seasonIdx){
   const bullpen = poolTeam.bullpen.map(clonePlayer);
   const idx = (starterIdx!==undefined && rotation[starterIdx]) ? starterIdx : 0;
   return { city:poolTeam.city, nick:poolTeam.nick, defense:{...poolTeam.defense}, color:poolTeam.color, abbr:poolTeam.abbr,
-    lineup, bench, rotation, bullpen, pitchers:[rotation[idx], ...bullpen], rosterSize:poolTeam.rosterSize,
+    lineup, bench, rotation, bullpen, pitchers:buildGamePitchers(rotation, rotation[idx], bullpen), rosterSize:poolTeam.rosterSize,
     extra: poolTeam.extra, // shared reference (not cloned) — a call-up during pre-game setup applies to the real SEASON roster, and this keeps the in-game view of "who's left in the minors" in sync with that automatically
     seasonIdx: seasonIdx===undefined ? null : seasonIdx };
 }
@@ -2729,7 +2741,7 @@ function computeMatCardAction(player, team, tk){
       const isCurrent = GS.pitcherIdx[tk]===idx;
       if(isCurrent){
         if(pitchingChangeAllowed(GS) && canRemovePitcher(GS)){
-          return { label:'Pitching Change\u2026', run: ()=>{ closePlayerCardView(); GS.stage='sub-pitching-pick'; render(); } };
+          return { label:'Pitching Change\u2026', run: ()=>{ closePlayerCardView(); PEN_PICK_VIEW='relievers'; GS.stage='sub-pitching-pick'; render(); } };
         }
       } else if(!GS.pitcherRemoved[tk].has(idx) && pitchingChangeAllowed(GS) && canRemovePitcher(GS)){
         const tired = isSeasonPitcherTired(tk, player);
@@ -2785,7 +2797,7 @@ function applyRosterSwap(team, incoming, outgoingName){
   // in normal use, but keeps this safe rather than throwing).
   const newStarter = (priorStarterName===outgoingName) ? team.rotation[rotIdx]
     : team.rotation.find(p=>p.name===priorStarterName) || team.rotation[0];
-  team.pitchers = [newStarter, ...team.bullpen].filter(Boolean);
+  team.pitchers = buildGamePitchers(team.rotation, newStarter, team.bullpen);
   return outgoing;
 }
 // MLB Season only: swaps a "minor leaguer" (team.extra — the leftover players who didn't make a real
@@ -4796,7 +4808,11 @@ function isCurrentlyBullpenArm(teamKey, pitcherObj){
   if(!pitcherObj) return false;
   const team = TEAMS[teamKey];
   if(team && team.bullpen && team.bullpen.some(p=>p.name===pitcherObj.name)) return true;
-  if(team && team.rotation && team.rotation.some(p=>p.name===pitcherObj.name)) return false;
+  if(team && team.rotation && team.rotation.some(p=>p.name===pitcherObj.name)){
+    // A rotation starter who is NOT today's starter can only be on the mound in relief, and then he is
+    // handled exactly like a starter stashed in the pen (relief stamina log, hold/save eligibility).
+    return !!(team.pitchers && team.pitchers[0] && team.pitchers[0].name!==pitcherObj.name);
+  }
   return pitcherObj.role==='RP'; // fallback when neither array is available to check against
 }
 // Moves a pitcher between a team's persistent rotation and bullpen arrays mid-season, converting his
@@ -4806,8 +4822,14 @@ function isCurrentlyBullpenArm(teamKey, pitcherObj){
 function movePitcherToBullpen(team, teamIdx, pitcherName){
   const idx = team.rotation.findIndex(p=>p.name===pitcherName);
   if(idx===-1) return false;
+  const restBefore = Math.max(1, team.rotation.length-1); // rest his rotation size required while he was in it
   const [pitcher] = team.rotation.splice(idx,1);
   team.bullpen.push(pitcher);
+  if(typeof SEASON!=='undefined' && SEASON && SEASON.starterRestDay && SEASON.starterRestDay[teamIdx+':'+pitcherName]!=null){
+    // day-based start rest -> relief day log anchored to the day he actually started
+    if(!SEASON.pitcherDayLog) SEASON.pitcherDayLog = {};
+    SEASON.pitcherDayLog[teamIdx+':'+pitcherName] = { day: SEASON.starterRestDay[teamIdx+':'+pitcherName]-restBefore, outs:18, prevDay:null, prevOuts:0 };
+  }
   if(typeof SEASON!=='undefined' && SEASON && SEASON.pitcherRest){
     const key = teamIdx+':'+pitcherName;
     const tiredUntil = SEASON.pitcherRest[key];
@@ -4826,6 +4848,12 @@ function movePitcherToRotation(team, teamIdx, pitcherName){
   if(idx===-1) return false;
   const [pitcher] = team.bullpen.splice(idx,1);
   team.rotation.push(pitcher);
+  if(typeof SEASON!=='undefined' && SEASON && SEASON.statsScope==='mlb' && SEASON.pitcherDayLog && SEASON.pitcherDayLog[teamIdx+':'+pitcherName]){
+    const dl = SEASON.pitcherDayLog[teamIdx+':'+pitcherName];
+    if(!SEASON.starterRestDay) SEASON.starterRestDay = {};
+    const k2 = teamIdx+':'+pitcherName;
+    SEASON.starterRestDay[k2] = Math.max(SEASON.starterRestDay[k2]||0, dl.day + Math.max(1, team.rotation.length-1));
+  }
   if(typeof SEASON!=='undefined' && SEASON){
     const key = teamIdx+':'+pitcherName;
     const streak = SEASON.pitcherStreak && SEASON.pitcherStreak[key];
@@ -4838,38 +4866,50 @@ function movePitcherToRotation(team, teamIdx, pitcherName){
   }
   return true;
 }
-function isSeasonPitcherTired(teamKey, pitcherObj){
-  const seasonIdx = TEAMS[teamKey] && TEAMS[teamKey].seasonIdx;
+// "Today" for rest math: the round of the game being set up / played, else the league's next day.
+function seasonTodayRound(){
+  return (typeof SEASON_GAME_IDX!=='undefined' && SEASON_GAME_IDX!=null && SEASON.schedule[SEASON_GAME_IDX] && SEASON.schedule[SEASON_GAME_IDX].round!=null)
+    ? SEASON.schedule[SEASON_GAME_IDX].round : currentLeagueDay()+1;
+}
+// Reliever-style stamina from the day log (see computeTiredDaysNeeded).
+function reliefLogTired(log, pitcherObj, today){
+  const daysSince = today - log.day;
+  const wasConsecutiveDay = log.prevDay===log.day-1;
+  const combinedOuts = log.outs + (wasConsecutiveDay ? log.prevOuts : 0);
+  const tiredDaysNeeded = computeTiredDaysNeeded(pitcherObj.ip||1, log.outs, wasConsecutiveDay, combinedOuts);
+  // A pitcher who threw within his limits needs zero rest days, full stop (never tired, not even on the
+  // day he pitched).
+  if(tiredDaysNeeded===0) return false;
+  return daysSince <= tiredDaysNeeded;
+}
+// Season-level tiredness straight from SEASON data (works before a game team exists, e.g. the
+// starter-choice screen). MLB Season goes by calendar DAYS, so an off day is a day of rest:
+//  - a pure reliever: relief day log only
+//  - a rotation starter: his start rest (starterRestDay = start day + rest days; tired through it)
+//    plus the relief log if he has ever been used out of the pen
+// Draft/other seasons have no off days, so games == days and the older games-based rest still applies.
+function seasonPitcherTiredData(seasonIdx, pitcherObj, opts){
   if(seasonIdx==null || typeof SEASON==='undefined' || !SEASON) return false;
   const key = seasonIdx+':'+pitcherObj.name;
-  if(SEASON.statsScope==='mlb' && isCurrentlyBullpenArm(teamKey, pitcherObj)){
+  const today = (opts && opts.today!=null) ? opts.today : seasonTodayRound();
+  const inRotation = !!(opts && opts.inRotation), isPen = !!(opts && opts.isPen);
+  if(SEASON.statsScope==='mlb'){
     const log = SEASON.pitcherDayLog && SEASON.pitcherDayLog[key];
-    if(!log) return false;
-    // "Today" is specifically the round of the game this pitcher is actually being considered for —
-    // not just the league's last known COMPLETED round. currentLeagueDay() only counts games already
-    // marked played, so for whichever team is first anywhere in the league to reach a given round,
-    // that round hasn't been marked played by anyone yet and doesn't register — even though it's the
-    // actual day this check is happening on. That silently undercounted elapsed rest by exactly one
-    // day for exactly that case. Falls back to the same currentLeagueDay()+1 approximation
-    // recordPitcherRestDebt already uses for an idle roster browse or a playoff game (no round field).
-    const today = (typeof SEASON_GAME_IDX!=='undefined' && SEASON_GAME_IDX!=null && SEASON.schedule[SEASON_GAME_IDX] && SEASON.schedule[SEASON_GAME_IDX].round!=null)
-      ? SEASON.schedule[SEASON_GAME_IDX].round
-      : currentLeagueDay()+1;
-    const daysSince = today - log.day;
-    const wasConsecutiveDay = log.prevDay===log.day-1;
-    const combinedOuts = log.outs + (wasConsecutiveDay ? log.prevOuts : 0);
-    const tiredDaysNeeded = computeTiredDaysNeeded(pitcherObj.ip||1, log.outs, wasConsecutiveDay, combinedOuts);
-    // A pitcher who threw within his limits needs zero rest days, full stop — this must never read as
-    // tired, not even on the very day he pitched (daysSince===0). Without this guard, "0 days needed"
-    // and "0 days have passed" both being zero made the plain daysSince<=tiredDaysNeeded comparison
-    // true, which is exactly backwards: it only showed up as a live problem on literally the first day
-    // of a season, before any other game anywhere had pushed the league day forward past his own.
-    if(tiredDaysNeeded===0) return false;
-    return daysSince <= tiredDaysNeeded;
+    if(log && reliefLogTired(log, pitcherObj, today)) return true;
+    if(isPen && !inRotation) return false;
+    const sd = SEASON.starterRestDay && SEASON.starterRestDay[key];
+    if(sd!=null) return today <= sd;
   }
   if(!SEASON.pitcherRest) return false;
   const tiredUntil = SEASON.pitcherRest[key] || 0;
   return teamGamesPlayedSoFar(seasonIdx) < tiredUntil;
+}
+function isSeasonPitcherTired(teamKey, pitcherObj){
+  const seasonIdx = TEAMS[teamKey] && TEAMS[teamKey].seasonIdx;
+  if(seasonIdx==null || typeof SEASON==='undefined' || !SEASON) return false;
+  const team = TEAMS[teamKey];
+  const inRotation = !!(team && team.rotation && team.rotation.some(p=>p.name===pitcherObj.name));
+  return seasonPitcherTiredData(seasonIdx, pitcherObj, { inRotation, isPen: isCurrentlyBullpenArm(teamKey, pitcherObj) });
 }
 function pitcherTiredExtraInnings(gs){
   const fk=fieldingTeamKey(gs); const p=currentPitcher(gs);
@@ -5002,7 +5042,7 @@ function finishPA(gs, runsIn, extraText){
   return {runsIn, dpText: extraText||''};
 }
 function nextAvailablePitcherIdx(gs, fk, fromIdx){
-  for(let i=fromIdx+1; i<TEAMS[fk].pitchers.length; i++){ if(!gs.pitcherRemoved[fk].has(i)) return i; }
+  for(let i=fromIdx+1; i<TEAMS[fk].pitchers.length; i++){ if(!gs.pitcherRemoved[fk].has(i) && !isStarterReliefSlot(TEAMS[fk], i)) return i; }
   return -1;
 }
 // Resets a side's stint-tracking whenever a new pitcher takes over — whether via the auto-relief
@@ -5473,7 +5513,7 @@ function cpuComputePullProbability(gs, fk){
   // real chance he stays in and tries to work through it rather than handing the ball to someone just
   // as cooked.
   if(outsPastLimit>=0){
-    const availPitchers = TEAMS[fk].pitchers.filter((pp,i)=>i!==pIdx && !gs.pitcherRemoved[fk].has(i));
+    const availPitchers = TEAMS[fk].pitchers.filter((pp,i)=>i!==pIdx && !gs.pitcherRemoved[fk].has(i) && !isStarterReliefSlot(TEAMS[fk], i));
     const restedAvail = availPitchers.filter(pp=>!isSeasonPitcherTired(fk, pp));
     if(availPitchers.length>0 && restedAvail.length===0) p -= 0.2;
   }
@@ -5488,7 +5528,7 @@ function cpuSelectReliever(gs, fk){
   const tk = fk==='home' ? 'away' : 'home';
   const availIdx = TEAMS[fk].pitchers
     .map((p,i)=>i)
-    .filter(i=>i!==gs.pitcherIdx[fk] && !gs.pitcherRemoved[fk].has(i));
+    .filter(i=>i!==gs.pitcherIdx[fk] && !gs.pitcherRemoved[fk].has(i) && !isStarterReliefSlot(TEAMS[fk], i));
   if(!availIdx.length) return -1;
   const runnersOnBase = [0,1,2].filter(i=>!!gs.bases[i]).length;
   const enteredLead = gs.score[fk]-gs.score[tk];
@@ -5584,7 +5624,7 @@ function cpuComputeDefensiveSubProbability(gs, fieldingGain){
 function cpuDecideDefenseChoice(gs){
   const fk = fieldingTeamKey(gs);
   if(pitchingChangeAllowed(gs) && canRemovePitcher(gs)){
-    const availPitchers = TEAMS[fk].pitchers.filter((p,i)=>i!==gs.pitcherIdx[fk] && !gs.pitcherRemoved[fk].has(i));
+    const availPitchers = TEAMS[fk].pitchers.filter((p,i)=>i!==gs.pitcherIdx[fk] && !gs.pitcherRemoved[fk].has(i) && !isStarterReliefSlot(TEAMS[fk], i));
     if(availPitchers.length>0 && cpuWeightedDecision(cpuComputePullProbability(gs, fk))){
       const newIdx = cpuSelectReliever(gs, fk);
       if(newIdx>=0){ performPitchingChange(gs, fk, newIdx); }
@@ -6278,9 +6318,19 @@ function appendBenchOrPitcherRestInfo(box, player, team){
   const isBullpenArmNow = team && team.bullpen && team.bullpen.some(p=>p.name===player.name);
   if(isPitcherRole && isBullpenArmNow){
     const lastGameIdx = SEASON.lastPitchedGameIdx && SEASON.lastPitchedGameIdx[key];
-    if(lastGameIdx!=null){
+    // MLB season: show real calendar DAYS since he last pitched (same "today" and day log the tired
+    // check uses), so an off-day counts as a day of rest instead of reading "1 game ago".
+    const dayLog = SEASON.statsScope==='mlb' && SEASON.pitcherDayLog && SEASON.pitcherDayLog[key];
+    if(dayLog){
+      const todayRound = (typeof SEASON_GAME_IDX!=='undefined' && SEASON_GAME_IDX!=null && SEASON.schedule[SEASON_GAME_IDX] && SEASON.schedule[SEASON_GAME_IDX].round!=null)
+        ? SEASON.schedule[SEASON_GAME_IDX].round : currentLeagueDay()+1;
+      const daysAgo = Math.max(0, todayRound - dayLog.day);
+      box.appendChild(el('div','rulesnote', daysAgo===0 ? 'Last Pitched: today' : `Last Pitched: ${daysAgo} day${daysAgo===1?'':'s'} ago`));
+    } else if(lastGameIdx!=null){
       const gamesAgo = teamGamesPlayedSoFar(seasonIdx) - lastGameIdx;
-      box.appendChild(el('div','rulesnote', `Last Pitched: ${gamesAgo} game${gamesAgo===1?'':'s'} ago`));
+      // Draft / non-MLB seasons have no off-days or calendar (each team plays one game per day), so a
+      // team game IS a day — same wording as MLB season.
+      box.appendChild(el('div','rulesnote', gamesAgo<=0 ? 'Last Pitched: today' : `Last Pitched: ${gamesAgo} day${gamesAgo===1?'':'s'} ago`));
     }
   } else if(!isPitcherRole){
     const isBenchPlayer = (SEASON.teams && SEASON.teams[seasonIdx] && SEASON.teams[seasonIdx].bench.some(p=>p.name===player.name)) || (team && team.bench && team.bench.some(p=>p.name===player.name));
@@ -7781,13 +7831,14 @@ function renderRestDayPick(){
     const row = el('div','prow clickable');
     row.innerHTML = `<div class="pos">SP</div><div class="nm">${p.name}</div><div class="sub2">${p.points} pt</div>`;
     row.onclick = ()=>{
-      const restNeeded = 3; // MLB Season's 4-man-rotation rest requirement
-      const newTiredUntil = teamGamesPlayedSoFar(teamIdx) + restNeeded;
-      if(!SEASON.pitcherRest) SEASON.pitcherRest = {};
+      const restNeeded = Math.max(1, team.rotation.length-1);
       const key = teamIdx+':'+p.name;
-      SEASON.pitcherRest[key] = Math.max(SEASON.pitcherRest[key]||0, newTiredUntil);
+      if(!SEASON.starterRestDay) SEASON.starterRestDay = {};
+      SEASON.starterRestDay[key] = Math.max(SEASON.starterRestDay[key]||0, (entry.round!=null?entry.round:currentLeagueDay()+1) + restNeeded);
       SEASON.rotationSkips = SEASON.rotationSkips || {};
       SEASON.rotationSkips[teamIdx] = (SEASON.rotationSkips[teamIdx]||0) + 1;
+      if(!SEASON.rotationNext) SEASON.rotationNext = {};
+      SEASON.rotationNext[teamIdx] = (team.rotation.findIndex(r=>r.name===p.name)+1) % team.rotation.length;
       entry.played = true;
       REST_DAY_PICK = null;
       render();
@@ -7820,10 +7871,7 @@ function renderStarterChoicePick(){
   // yet at this point in the flow (the team hasn't been cloned for today's game) — so check tiredness
   // directly against the persistent SEASON data instead, same underlying logic either way.
   const tiredFor = (teamIdx, pitcherObj)=>{
-    const key = teamIdx+':'+pitcherObj.name;
-    if(!SEASON.pitcherRest) return false;
-    const tiredUntil = SEASON.pitcherRest[key] || 0;
-    return teamGamesPlayedSoFar(teamIdx) < tiredUntil;
+    return seasonPitcherTiredData(teamIdx, pitcherObj, { inRotation:true, isPen:false, today:(g.round!=null?g.round:undefined) });
   };
 
   [[awayIdx, awaySelected, awayHuman, (i)=>{STARTER_CHOICE_PICK.awaySelected=i;}],
@@ -8486,8 +8534,21 @@ function recordPitcherRestDebt(gs, awayIdx, homeIdx, dayOverride){
         // as written. Reads the team's CURRENT rotation length, not a fixed assumption, since a
         // mid-season move between rotation and bullpen can genuinely change it.
         const restNeeded = isMLBSeason ? Math.max(1, TEAMS[tk].rotation.length-1) : 4;
-        const newTiredUntil = gamesPlayedBefore + 1 + restNeeded;
-        SEASON.pitcherRest[key] = Math.max(SEASON.pitcherRest[key]||0, newTiredUntil);
+        if(isMLBSeason){
+          // MLB: rest is counted in calendar days regardless of innings thrown, so an off day counts.
+          if(!SEASON.starterRestDay) SEASON.starterRestDay = {};
+          SEASON.starterRestDay[key] = Math.max(SEASON.starterRestDay[key]||0, today + restNeeded);
+        } else {
+          const newTiredUntil = gamesPlayedBefore + 1 + restNeeded;
+          SEASON.pitcherRest[key] = Math.max(SEASON.pitcherRest[key]||0, newTiredUntil);
+        }
+        // The rotation always rolls to whoever follows the pitcher who ACTUALLY started, in or out of order.
+        const rotArr = SEASON.teams && SEASON.teams[teamIdx] && SEASON.teams[teamIdx].rotation;
+        const ri = rotArr ? rotArr.findIndex(p=>p.name===name) : -1;
+        if(ri>=0 && TEAMS[tk].pitchers[0] && TEAMS[tk].pitchers[0].name===name){
+          if(!SEASON.rotationNext) SEASON.rotationNext = {};
+          SEASON.rotationNext[teamIdx] = (ri+1) % rotArr.length;
+        }
       } else if(isMLBSeason){
         // Day-based bullpen stamina: track the actual DAY he pitched (not just "the team's Nth game"),
         // so a scheduled off-day genuinely counts as rest even if the team's own next game is still a
@@ -9732,8 +9793,8 @@ function finalizeMLBSeasonSetup(){
 }
 
 function simSeasonGame(g){
-  const awayStarterIdx = nextStarterIdx(g.awayIdx);
-  const homeStarterIdx = nextStarterIdx(g.homeIdx);
+  const awayStarterIdx = nextStarterIdx(g.awayIdx, g.round);
+  const homeStarterIdx = nextStarterIdx(g.homeIdx, g.round);
   TEAMS.away = cloneTeamForGame(SEASON.teams[g.awayIdx], awayStarterIdx, g.awayIdx);
   TEAMS.home = cloneTeamForGame(SEASON.teams[g.homeIdx], homeStarterIdx, g.homeIdx);
   enforceMandatoryBenchStarts(TEAMS.away, g.awayIdx);
@@ -9748,9 +9809,25 @@ function simSeasonGame(g){
 // A team's next rotation turn — normally just games played so far, modulo rotation size, but a
 // deliberately-skipped start on an off day (see the rest-day acknowledgment flow) advances this the
 // same way an actual start would, without that start ever really happening.
-function nextStarterIdx(teamIdx){
-  const skips = (SEASON.rotationSkips && SEASON.rotationSkips[teamIdx]) || 0;
-  return (teamGamesPlayedSoFar(teamIdx) + skips) % SEASON.teams[teamIdx].rotation.length;
+// Default starter: start from whoever follows the last pitcher who actually started, then take the
+// first starter from there (wrapping around) who is NOT tired on this game's day. If everyone is tired,
+// fall back to the plain next-in-line. The person can still pick anyone, tired or not.
+function nextStarterIdx(teamIdx, round){
+  const rot = SEASON.teams[teamIdx].rotation;
+  const len = rot.length;
+  const ptr = SEASON.rotationNext && SEASON.rotationNext[teamIdx];
+  let start;
+  if(ptr!=null) start = ptr % len;
+  else {
+    const skips = (SEASON.rotationSkips && SEASON.rotationSkips[teamIdx]) || 0;
+    start = (teamGamesPlayedSoFar(teamIdx) + skips) % len;
+  }
+  const today = round!=null ? round : seasonTodayRound();
+  for(let k=0;k<len;k++){
+    const i = (start+k) % len;
+    if(!seasonPitcherTiredData(teamIdx, rot[i], { inRotation:true, isPen:false, today })) return i;
+  }
+  return start;
 }
 function currentSeasonRound(){
   const unplayed = SEASON.schedule.filter(g=>!g.played);
@@ -9912,8 +9989,8 @@ function renderSeasonHub(){
           const btn = el('button','btn small secondary', g.pendingGame ? 'Enter Game' : 'Start Game');
           btn.onclick = (e)=>{
             e.stopPropagation();
-            const awayStarterIdx = nextStarterIdx(g.awayIdx);
-            const homeStarterIdx = nextStarterIdx(g.homeIdx);
+            const awayStarterIdx = nextStarterIdx(g.awayIdx, g.round);
+            const homeStarterIdx = nextStarterIdx(g.homeIdx, g.round);
             const awayTeamData = cloneTeamForGame(SEASON.teams[g.awayIdx], awayStarterIdx, g.awayIdx);
             const homeTeamData = cloneTeamForGame(SEASON.teams[g.homeIdx], homeStarterIdx, g.homeIdx);
             enforceMandatoryBenchStarts(awayTeamData, g.awayIdx);
@@ -9935,8 +10012,8 @@ function renderSeasonHub(){
           row.onclick = ()=>{
             const awayHuman = SEASON.humanControlled ? SEASON.humanControlled[g.awayIdx] : true;
             const homeHuman = SEASON.humanControlled ? SEASON.humanControlled[g.homeIdx] : true;
-            const awayDefault = nextStarterIdx(g.awayIdx);
-            const homeDefault = nextStarterIdx(g.homeIdx);
+            const awayDefault = nextStarterIdx(g.awayIdx, g.round);
+            const homeDefault = nextStarterIdx(g.homeIdx, g.round);
             STARTER_CHOICE_PICK = { g, awayIdx:g.awayIdx, homeIdx:g.homeIdx, awayDefault, homeDefault,
               awaySelected: awayDefault, homeSelected: homeDefault, awayHuman, homeHuman };
             render();
@@ -11851,7 +11928,7 @@ function renderMatRosterPanel(){
     const removable = pitchingChangeAllowed(GS) && canRemovePitcher(GS);
     if(tk===fieldingTeamKey(GS) && GS.stage==='defense-choice' && removable){
       const btn = el('button','btn small','Pitching Change\u2026');
-      btn.onclick = ()=>{ MAT_ROSTER_PANEL=null; GS.stage='sub-pitching-pick'; render(); };
+      btn.onclick = ()=>{ MAT_ROSTER_PANEL=null; PEN_PICK_VIEW='relievers'; GS.stage='sub-pitching-pick'; render(); };
       card.appendChild(btn);
     } else {
       actionNote = 'A pitching change isn\u2019t available right now \u2014 tap a card below to view it.';
@@ -11860,7 +11937,7 @@ function renderMatRosterPanel(){
   if(actionNote) card.appendChild(el('div','mat-roster-note', actionNote));
 
   const grid = el('div','mat-roster-grid');
-  const players = kind==='bench' ? team.bench : (team.pitchers||[]).slice(1);
+  const players = kind==='bench' ? team.bench : (team.pitchers||[]).slice(1).filter((p,k)=>!isStarterReliefSlot(team,k+1));
   if(players.length===0){
     grid.appendChild(el('div','mat-roster-note', kind==='bench' ? 'No bench players available.' : 'No relievers available.'));
   }
@@ -11985,7 +12062,7 @@ function renderGameMat(){
     const benchKey = tk==='home' ? 'home_bench' : 'visitor_bench';
     const bullpenKey = tk==='home' ? 'home_bullpen' : 'visitor_bullpen';
     matPlaceSlot(inner, MAT_SLOTS[benchKey], matStackEl(team, team.bench, 'BENCH', tk, 'bench'));
-    matPlaceSlot(inner, MAT_SLOTS[bullpenKey], matStackEl(team, (team.pitchers||[]).slice(1), 'BULLPEN', tk, 'bullpen'));
+    matPlaceSlot(inner, MAT_SLOTS[bullpenKey], matStackEl(team, (team.pitchers||[]).slice(1).filter((p,k)=>!isStarterReliefSlot(team,k+1)), 'BULLPEN', tk, 'bullpen'));
   });
 
   wrap.appendChild(inner);
@@ -12263,7 +12340,7 @@ function renderDefenseChoice(m, canInfieldIn){
     const removable = canRemovePitcher(GS);
     const pchBtn = el('button','btn small secondary','Pitching Change');
     pchBtn.disabled = !removable;
-    pchBtn.onclick=()=>{ GS.stage='sub-pitching-pick'; render(); };
+    pchBtn.onclick=()=>{ PEN_PICK_VIEW='relievers'; GS.stage='sub-pitching-pick'; render(); };
     row.appendChild(pchBtn);
     if(!removable){
       const entry = GS.pitcherEntry[fk];
@@ -12555,13 +12632,20 @@ function renderCatcherShiftBenchPick(m){
   dz.appendChild(row);
   m.appendChild(dz);
 }
+let PEN_PICK_VIEW = 'relievers';
 function renderPitchingChangePick(m){
   const fk = fieldingTeamKey(GS);
   const dz = el('div','decision');
-  dz.innerHTML = `<div class="lbl">Bring In Which Pitcher?</div>`;
+  const showStarters = PEN_PICK_VIEW==='starters';
+  dz.innerHTML = `<div class="lbl">Bring In Which ${showStarters?'Starter':'Pitcher'}?</div>`;
   const row = el('div','btnrow');
+  let shown = 0, startersAvail = 0;
   TEAMS[fk].pitchers.forEach((p,i)=>{
     if(i===GS.pitcherIdx[fk] || GS.pitcherRemoved[fk].has(i)) return;
+    const isStarterArm = isStarterReliefSlot(TEAMS[fk], i);
+    if(isStarterArm) startersAvail++;
+    if(isStarterArm !== showStarters) return;
+    shown++;
     const tired = isSeasonPitcherTired(fk, p);
     const btn = el('button','btn small secondary', `${p.name} (CMD ${p.command})${tired?' \u26a0\ufe0f Tired':''}`);
     btn.onclick=()=>{
@@ -12569,7 +12653,7 @@ function renderPitchingChangePick(m){
         player: p, team: TEAMS[fk], opts: {isPitcher:true, tired: tired?1:0},
         confirmLabel: 'Bring Him In',
         onConfirm: ()=>{
-          const bringIn = ()=>{ performPitchingChange(GS, fk, i); GS.stage='defense-choice'; render(); };
+          const bringIn = ()=>{ PEN_PICK_VIEW='relievers'; performPitchingChange(GS, fk, i); GS.stage='defense-choice'; render(); };
           if(tired){
             CONFIRM_STATE = { message: `${p.name} is tired \u2014 are you sure you want to bring him in?`, onConfirm: bringIn };
             render();
@@ -12583,9 +12667,16 @@ function renderPitchingChangePick(m){
     };
     row.appendChild(btn);
   });
-  const cancel = el('button','btn small secondary','Cancel'); cancel.onclick=()=>{ GS.stage='defense-choice'; render(); };
+  if(!shown) row.appendChild(el('div','rulesnote', showStarters ? 'No starters available.' : 'No relievers available.'));
+  const cancel = el('button','btn small secondary','Cancel'); cancel.onclick=()=>{ PEN_PICK_VIEW='relievers'; GS.stage='defense-choice'; render(); };
   row.appendChild(cancel);
   dz.appendChild(row);
+  // Toggle at the bottom: relievers by default, "Starters" swaps to the rotation arms (and back).
+  if(showStarters || startersAvail>0){
+    const tog = el('button','btn small', showStarters ? 'Relievers' : 'Starters'); tog.style.marginTop='10px';
+    tog.onclick=()=>{ PEN_PICK_VIEW = showStarters ? 'relievers' : 'starters'; render(); };
+    dz.appendChild(tog);
+  }
   m.appendChild(dz);
 }
 // House-rule position-player-pitching, step 1: pick who takes the mound. Bench players convert
@@ -15023,6 +15114,7 @@ function renderMatView(){
     const t = TEAMS[teamKey];
     const row = el('div','matbullpen');
     t.pitchers.forEach((p,i)=>{
+      if(isStarterReliefSlot(t, i) && GS.pitcherIdx[teamKey]!==i && !(GS.pitcherRemoved[teamKey] && GS.pitcherRemoved[teamKey].has(i))) return;
       const isActive = teamKey===fk && GS.pitcherIdx[fk]===i;
       const box = el('div','matbullbox '+teamKey+(isActive?' active':''));
       box.innerHTML = `<div class="role">${i===0?'Starter':'Bullpen'}</div><div class="nm">${p.name}</div><div class="st">CMD ${p.command} · X${p.xZone}</div>`;
